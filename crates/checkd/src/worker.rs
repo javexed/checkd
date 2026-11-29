@@ -62,8 +62,9 @@ options:
   --update-signer <file>
                         take only binaries signed by the key of one of
                         the certificates in this file (PEM), and none
-                        signed before the one it has; the keys change
-                        only by a handover signed by one of them
+                        signed before the one it has (the signing key,
+                        then the recovery key); they change only by a
+                        handover the recovery key signs
 ";
 
 pub struct WorkerArgs {
