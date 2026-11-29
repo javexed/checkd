@@ -246,6 +246,11 @@ struct Hidden {
 
 #[cfg(unix)]
 static mut BEFORE: Option<libc::termios> = None;
+#[cfg(unix)]
+const SIGNALS: [libc::c_int; 3] = [libc::SIGINT, libc::SIGTERM, libc::SIGHUP];
+/// What the signals did before, put back after.
+#[cfg(unix)]
+static mut HANDLERS: [libc::sighandler_t; 3] = [libc::SIG_DFL; 3];
 
 #[cfg(unix)]
 extern "C" fn put_back(signal: libc::c_int) {
@@ -267,13 +272,28 @@ impl Hidden {
         }
         unsafe {
             *std::ptr::addr_of_mut!(BEFORE) = Some(before);
-            for signal in [libc::SIGINT, libc::SIGTERM, libc::SIGHUP] {
-                libc::signal(signal, put_back as extern "C" fn(libc::c_int) as libc::sighandler_t);
+            for (i, signal) in SIGNALS.into_iter().enumerate() {
+                (*std::ptr::addr_of_mut!(HANDLERS))[i] = libc::signal(signal, put_back as extern "C" fn(libc::c_int) as libc::sighandler_t);
             }
         }
         let mut quiet = before;
         quiet.c_lflag &= !libc::ECHO;
-        (unsafe { libc::tcsetattr(0, libc::TCSANOW, &quiet) } == 0).then_some(Hidden { before })
+        if unsafe { libc::tcsetattr(0, libc::TCSANOW, &quiet) } != 0 {
+            Self::release();
+            return None;
+        }
+        Some(Hidden { before })
+    }
+
+    /// The signals as they were before.
+    #[cfg(unix)]
+    fn release() {
+        unsafe {
+            for (i, signal) in SIGNALS.into_iter().enumerate() {
+                libc::signal(signal, (*std::ptr::addr_of!(HANDLERS))[i]);
+            }
+            *std::ptr::addr_of_mut!(BEFORE) = None;
+        }
     }
 
     #[cfg(not(unix))]
@@ -285,12 +305,11 @@ impl Hidden {
 impl Drop for Hidden {
     fn drop(&mut self) {
         #[cfg(unix)]
-        unsafe {
-            libc::tcsetattr(0, libc::TCSANOW, &self.before);
-            for signal in [libc::SIGINT, libc::SIGTERM, libc::SIGHUP] {
-                libc::signal(signal, libc::SIG_DFL);
+        {
+            unsafe {
+                libc::tcsetattr(0, libc::TCSANOW, &self.before);
             }
-            *std::ptr::addr_of_mut!(BEFORE) = None;
+            Self::release();
         }
     }
 }
@@ -389,6 +408,8 @@ mod tests {
         assert!(pinned.handed_over(&text.replacen("\n1700000000\n", "\n+1700000000\n", 1), now()).is_err());
         assert!(pinned.handed_over(&text.replace('\n', "\r\n"), now()).is_err());
         assert!(pinned.handed_over("hello", now()).is_err());
+        let (head, sig) = text.rsplit_once("signature ").unwrap();
+        assert!(pinned.handed_over(&format!("{head}signature {}", sig.to_uppercase()), now()).unwrap_err().contains("not hex"));
         // The recovery key cannot be handed to itself; a file of two certificates, or none, is refused.
         assert!(handover(&recovery, &certificate(&recovery, "again").unwrap(), t).unwrap_err().contains("recovery key"));
         assert!(handover(&recovery, &format!("{new_cert}{new_cert}"), t).unwrap_err().contains("not one certificate"));
@@ -467,6 +488,13 @@ mod tests {
         let mut now = pinned.clone();
         crate::update::take_handovers(&exe, &mut now);
         assert_eq!(now.at, 200);
+        // A handover taken stays taken on a start with the clock far behind it.
+        let ahead = handover(&recovery, &certificate(&new_seed().unwrap(), "4").unwrap(), super::now() + 2 * 86400);
+        assert!(now.handed_over(&ahead.clone().unwrap(), super::now()).is_err());
+        std::fs::write(dir.join("checkd-agent.keys"), format!("{}\n{}\n", lines.join("\n"), hex(ahead.unwrap().as_bytes()))).unwrap();
+        let mut later = pinned.clone();
+        crate::update::take_handovers(&exe, &mut later);
+        assert!(later.at > 200);
         let sig = |seed: &[u8; 32]| key_pair(seed).sign(statement("f", "s", 1).as_bytes()).as_ref().to_vec();
         assert!(now.signs("f", "s", 1, &sig(&third)));
         assert!(!now.signs("f", "s", 1, &sig(&second)));

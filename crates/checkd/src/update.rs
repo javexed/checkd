@@ -89,7 +89,12 @@ impl Signers {
     /// now. nuthatch's signing.ts reads it the same way.
     pub fn handed_over(&self, text: &str, now: u64) -> Result<Signers, String> {
         let (said, signature) = text.rsplit_once("signature ").ok_or("a handover of keys without its signature")?;
-        let signature = unhex(signature.trim()).ok_or("a handover of keys with a signature that is not hex")?;
+        // Lower-case hex alone, as nuthatch reads it.
+        let signature = signature.trim_end_matches('\n');
+        if !signature.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)) {
+            return Err("a handover of keys with a signature that is not hex".into());
+        }
+        let signature = unhex(signature).ok_or("a handover of keys with a signature that is not hex")?;
         let rest = said.strip_prefix(KEYS_HEAD).ok_or("not a handover of keys")?;
         let (time, certificates) = rest.split_once('\n').ok_or("a handover of keys without its time")?;
         if time.is_empty() || time.len() > 15 || !time.bytes().all(|b| b.is_ascii_digit()) {
@@ -117,7 +122,7 @@ impl Signers {
         if at <= self.at {
             return Err("a handover of keys no later than the one this agent has".into());
         }
-        if at > now + 24 * 3600 {
+        if at > now.saturating_add(24 * 3600) {
             return Err("a handover of keys from the future".into());
         }
         Ok(Signers { keys, at })
@@ -196,11 +201,13 @@ pub(crate) fn signers_in(pem: &[u8]) -> Vec<Signer> {
 
 /// The handovers this agent took, one per line in hex, applied again from
 /// the keys of `--update-signer`; one that no longer follows is passed over.
+/// Not held to the clock: one taken stays taken on a start with the clock
+/// behind.
 pub(crate) fn take_handovers(exe: &Path, signers: &mut Signers) {
     let Ok(text) = std::fs::read_to_string(beside(exe, "keys", false)) else { return };
     for line in text.lines() {
         if let Some(Ok(handover)) = unhex(line.trim()).map(String::from_utf8) {
-            if let Ok(next) = signers.handed_over(&handover, now()) {
+            if let Ok(next) = signers.handed_over(&handover, u64::MAX) {
                 *signers = next;
             }
         }
