@@ -1,3 +1,7 @@
 # Corpus files are test input and oracle output. Keep every byte as it is,
 # including the CR LF line endings some cases use on purpose.
 corpus/** -text
+
+# Signed test data: a signature covers every byte, so no checkout may
+# change their line endings (Windows would make them CR LF).
+crates/checkd/testdata/** -text
