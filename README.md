@@ -105,8 +105,10 @@ config Naemon takes too.
   its own, which runs one host's checks there over an outgoing TLS
   connection ([docs/agent.md](docs/agent.md)). Tested on Linux, and
   for Windows under Wine (`runs/agent-windows/run`), not yet on a Windows
-  machine. Experimental, and so is its updating itself from nuthatch:
-  the binaries are not signed yet ([TODO.md](TODO.md)).
+  machine. Experimental, and so is its updating itself from nuthatch,
+  which takes only binaries signed by the site's keys, kept away from
+  nuthatch if it likes (`checkd sign`,
+  [docs/agent.md](docs/agent.md#keys-kept-away-from-nuthatch)).
 - **Checks without a plugin**: ping, a TCP port, a web page, a
   certificate, a service, and a host's disks, memory, load and CPU, with
   a margin against a value that wavers at a limit; and a notification to

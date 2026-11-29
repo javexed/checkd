@@ -27,6 +27,8 @@ mod store;
 #[cfg(test)]
 mod testing;
 #[cfg(feature = "workers")]
+mod sign;
+#[cfg(feature = "workers")]
 mod tls;
 mod trend;
 #[cfg(feature = "workers")]
@@ -56,6 +58,7 @@ usage: checkd verify [options] <main-config-file>
        checkd check checkd:<check> [options]
        checkd worker [options]
        checkd make-certs <dir> <engine host name>...
+       checkd sign --new-keys <dir> | <dir> | --replace-key <cert> <dir>
 
 verify reads a Nagios or Naemon configuration and reports what is wrong
 with it. It exits 0 when the configuration can be used, 1 when it has
@@ -80,8 +83,10 @@ the engine would run it for a command line that begins with checkd:
 worker runs the jobs of an engine started with --workers, on another
 machine; checkd worker --help says how. make-certs writes a certificate
 authority and a certificate for the engine's host names into <dir>, for
-a site that has none of its own. Both only in a build with the workers
-feature.
+a site that has none of its own. sign makes the keys that sign agents'
+binaries (kept in a password manager, never by nuthatch), signs a build
+of them, or hands over from a lost key (docs/agent.md). These only in a
+build with the workers feature.
 
 options of verify:
   --dump <file>         write the resolved objects to <file>, in the layout
@@ -188,6 +193,8 @@ enum Asked {
     Worker(worker::WorkerArgs),
     #[cfg(feature = "workers")]
     MakeTlsFiles(PathBuf, Vec<String>),
+    #[cfg(feature = "workers")]
+    Sign(sign::SignArgs),
 }
 
 fn parse_run(mut args: impl Iterator<Item = String>) -> Result<run::RunArgs, String> {
@@ -346,8 +353,10 @@ fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Asked, String> {
             }
             return Ok(Asked::MakeTlsFiles(PathBuf::from(dir), names));
         }
+        #[cfg(feature = "workers")]
+        Some("sign") => return sign::parse(args).map(Asked::Sign),
         #[cfg(not(feature = "workers"))]
-        Some("worker" | "make-certs") => {
+        Some("worker" | "make-certs" | "sign") => {
             return Err("this checkd was built without remote workers (the workers feature)".to_string());
         }
         Some("--version") => return Err(format!("checkd {}", env!("CHECKD_VERSION"))),
@@ -429,6 +438,16 @@ fn main() -> ExitCode {
                 Err(err) => {
                     eprintln!("{err}");
                     ExitCode::from(2)
+                }
+            };
+        }
+        #[cfg(feature = "workers")]
+        Ok(Asked::Sign(asked)) => {
+            return match sign::run(asked) {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(err) => {
+                    eprintln!("{err}");
+                    ExitCode::from(1)
                 }
             };
         }
