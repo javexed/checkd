@@ -133,29 +133,40 @@ certificates only (nuthatch's docs/agents.md says how to set it up):
   the binaries listed in `<dir>/SHA256SUMS`, each read again first, into
   `<dir>/SIGNATURES`: a line for each, `<file> <SHA-256> <time>
   <signature>`, the signature as above.
-- `checkd sign --replace-key <cert> <dir>`: asks for the key that stays
-  and writes `<dir>/KEYS`, a handover to the key of `<cert>` and the one
-  that stays, signed by the latter.
+- `checkd sign --replace-key <cert> <dir>`: asks for the recovery key
+  and writes `<dir>/KEYS`, a handover to the key of `<cert>` (the file's
+  one certificate alone) as the signing key, and to the recovery key,
+  which signs it. A lost recovery key is not replaced so: the agents are
+  installed again, with new keys.
 
-A key is never written to a file.
+A key is never written to a file; new keys are shown on the terminal,
+not on a stdout sent elsewhere.
 
 ### Handovers of keys
 
-The keys an agent takes change only by a handover that one of them
-signed:
+The keys an agent takes, a signing key and a recovery key in that order,
+change only by a handover:
 
     checkd-agent keys
     <time>
     <the new keys' certificates, PEM>
     signature <hex>
 
-The signature is of everything before its line. nuthatch passes a
-handover to an agent that asks with keys it leads from, first in the
-answer: `keys <the handover, hex>` on a line of its own, then the answer
-as above. The agent takes it when it is signed by one of its keys and
-later than the last it took, keeps it (`checkd-agent.keys`, one per line,
-in hex) and at each start takes them again, from the certificates of
-`--update-signer`, passing over one that does not follow.
+The signature is of everything before its line. It gives two
+certificates: a new signing key, then the recovery key, which signs it
+and stays (an agent of one key, from before, takes two keys from a
+handover that key signed). Its time is later than the last the agent
+took, and not more than a day from now.
+
+nuthatch passes a handover to an agent that asks with exactly the keys
+it leads from, first in the answer: `keys <the handover, hex>` on a line
+of its own, then the answer as above. The agent keeps one it takes
+(`checkd-agent.keys`, one per line, in hex) and at each start takes them
+again, from the certificates of `--update-signer`, passing over one that
+does not follow; one it does not take is said and passed over, and the
+rest of the answer read. nuthatch installs an agent with a line
+`checkd-agent keys at <time>` in the `--update-signer` file, the time of
+the last handover, so that it takes none from before.
 
 ### Going back
 

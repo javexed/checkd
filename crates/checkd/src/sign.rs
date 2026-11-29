@@ -9,8 +9,10 @@
 //!   `scripts/build-agents.sh` writes them, with their `SHA256SUMS`) into
 //!   `<dir>/SIGNATURES`, a line for each: file, SHA-256, time, signature.
 //! - `checkd sign --replace-key <cert> <dir>`: a handover to the key of
-//!   `<cert>` in place of a lost one, signed by the key that stays, into
-//!   `<dir>/KEYS`. Agents take it as they take an update.
+//!   `<cert>` in place of a lost signing key, signed by the recovery key,
+//!   which stays, into `<dir>/KEYS`. Agents take it as they take an
+//!   update. A lost recovery key is not replaced so: agents are installed
+//!   again, with new keys.
 //!
 //! A key is asked for without showing it, and is never written to a file.
 
@@ -58,7 +60,7 @@ pub fn run(asked: SignArgs) -> Result<(), String> {
         }
         SignArgs::ReplaceKey(cert, dir) => {
             let new = std::fs::read_to_string(&cert).map_err(|err| format!("cannot read {}: {err}", cert.display()))?;
-            let seed = read_key(&ask("The key that stays (the recovery key, or the signing key when the recovery key is lost): ")?)?;
+            let seed = read_key(&ask("Recovery key: ")?)?;
             let text = handover(&seed, &new, now())?;
             write_file(&dir.join("KEYS"), &text)?;
             println!(
@@ -77,14 +79,23 @@ fn new_keys(dir: &Path) -> Result<(), String> {
         }
     }
     let (signing, recovery) = (new_seed()?, new_seed()?);
-    println!(
+    // To the terminal, when there is one: not into a file stdout goes to.
+    let mut shown: Box<dyn Write> = match std::fs::OpenOptions::new().write(true).open("/dev/tty") {
+        Ok(tty) => Box::new(tty),
+        Err(_) => Box::new(std::io::stdout()),
+    };
+    writeln!(
+        shown,
         "Two keys sign the agents' binaries. Save each in your password manager now, as two entries;\n\
          nuthatch never has them, and without them no new agent binary can be signed.\n\n\
          Signing key, for each new build:\n\n    {}\n\n\
          Recovery key, to replace a lost signing key (keep it apart, also on paper):\n\n    {}\n",
         key_text(&signing),
         key_text(&recovery)
-    );
+    )
+    .and_then(|()| shown.flush())
+    .map_err(|err| format!("cannot show the keys: {err}"))?;
+    drop(shown);
     for (name, seed) in [("signing", &signing), ("recovery", &recovery)] {
         let mut tries = 0;
         loop {
@@ -136,17 +147,25 @@ pub fn sign_dir(dir: &Path, seed: &[u8; 32], time: u64) -> Result<usize, String>
     Ok(n)
 }
 
-/// A handover to the keys of `new` (PEM) and of `seed`, signed by `seed`.
+/// A handover to the key of `new` (one certificate, PEM) as the signing
+/// key, and to the recovery key `seed`, which signs it.
 pub fn handover(seed: &[u8; 32], new: &str, time: u64) -> Result<String, String> {
-    let given = signers_in(new.as_bytes());
+    // The certificate alone, whatever else the file holds.
+    let blocks: Vec<&str> = new.match_indices("-----BEGIN CERTIFICATE-----").map(|(at, _)| &new[at..]).collect();
+    let [block] = blocks.as_slice() else {
+        return Err("the file given holds not one certificate".into());
+    };
+    let end = block.find("-----END CERTIFICATE-----").ok_or("the certificate given has no end")? + "-----END CERTIFICATE-----".len();
+    let cert = format!("{}\n", &block[..end]);
+    let given = signers_in(cert.as_bytes());
     if given.is_empty() {
         return Err("the certificate given holds no key".into());
     }
-    let own = certificate(seed, "checkd agent key")?;
+    let own = certificate(seed, "checkd agent recovery key")?;
     if signers_in(own.as_bytes()).first().map(|k| k.id) == given.first().map(|k| k.id) {
-        return Err("the certificate given is of the key that stays".into());
+        return Err("the certificate given is the recovery key's".into());
     }
-    let said = keys_statement(time, &[new.to_string(), own]);
+    let said = keys_statement(time, &[cert, own]);
     let signature = key_pair(seed).sign(said.as_bytes());
     Ok(format!("{said}signature {}\n", hex(signature.as_ref())))
 }
@@ -218,10 +237,25 @@ fn ask(prompt: &str) -> Result<String, String> {
     }
 }
 
-/// The terminal's echo, off while this lives.
+/// The terminal's echo, off while this lives, and put back too when the
+/// program is interrupted while it is off.
 struct Hidden {
     #[cfg(unix)]
     before: libc::termios,
+}
+
+#[cfg(unix)]
+static mut BEFORE: Option<libc::termios> = None;
+
+#[cfg(unix)]
+extern "C" fn put_back(signal: libc::c_int) {
+    // Only what may be done in a signal handler: put the echo back, end.
+    unsafe {
+        if let Some(before) = *std::ptr::addr_of!(BEFORE) {
+            libc::tcsetattr(0, libc::TCSANOW, &before);
+        }
+        libc::_exit(128 + signal);
+    }
 }
 
 impl Hidden {
@@ -230,6 +264,12 @@ impl Hidden {
         let mut before: libc::termios = unsafe { std::mem::zeroed() };
         if unsafe { libc::tcgetattr(0, &mut before) } != 0 {
             return None;
+        }
+        unsafe {
+            *std::ptr::addr_of_mut!(BEFORE) = Some(before);
+            for signal in [libc::SIGINT, libc::SIGTERM, libc::SIGHUP] {
+                libc::signal(signal, put_back as extern "C" fn(libc::c_int) as libc::sighandler_t);
+            }
         }
         let mut quiet = before;
         quiet.c_lflag &= !libc::ECHO;
@@ -247,6 +287,10 @@ impl Drop for Hidden {
         #[cfg(unix)]
         unsafe {
             libc::tcsetattr(0, libc::TCSANOW, &self.before);
+            for signal in [libc::SIGINT, libc::SIGTERM, libc::SIGHUP] {
+                libc::signal(signal, libc::SIG_DFL);
+            }
+            *std::ptr::addr_of_mut!(BEFORE) = None;
         }
     }
 }
@@ -318,10 +362,11 @@ mod tests {
         let (signing, recovery, new, stranger) = (new_seed().unwrap(), new_seed().unwrap(), new_seed().unwrap(), new_seed().unwrap());
         let pinned = signers(&[&certificate(&signing, "s").unwrap(), &certificate(&recovery, "r").unwrap()]);
         let new_cert = certificate(&new, "new").unwrap();
+        let t = 1_700_000_000;
 
-        let text = handover(&recovery, &new_cert, 1_800_000_000).unwrap();
-        let next = pinned.handed_over(&text).unwrap();
-        assert_eq!(next.at, 1_800_000_000);
+        let text = handover(&recovery, &new_cert, t).unwrap();
+        let next = pinned.handed_over(&text, now()).unwrap();
+        assert_eq!(next.at, t);
         assert_eq!(next.keys.len(), 2);
         // The new key signs; the lost one no longer does; the recovery key still does.
         let sig = |seed: &[u8; 32]| key_pair(seed).sign(statement("f", "s", 1).as_bytes()).as_ref().to_vec();
@@ -329,15 +374,37 @@ mod tests {
         assert!(next.signs("f", "s", 1, &sig(&recovery)));
         assert!(!next.signs("f", "s", 1, &sig(&signing)));
 
-        // Not signed by a pinned key; not later; changed after signing.
-        assert!(pinned.handed_over(&handover(&stranger, &new_cert, 1_800_000_000).unwrap()).unwrap_err().contains("not signed"));
-        assert!(next.handed_over(&handover(&recovery, &new_cert, 1_800_000_000).unwrap()).unwrap_err().contains("no later"));
-        let changed = text.replacen("1800000000", "1800000009", 1);
-        assert!(pinned.handed_over(&changed).is_err());
-        assert!(pinned.handed_over("hello").is_err());
-        // The key that stays cannot be handed to itself.
-        assert!(handover(&recovery, &certificate(&recovery, "again").unwrap(), 1).unwrap_err().contains("stays"));
-        assert!(handover(&recovery, "not a certificate", 1).is_err());
+        // Only the recovery key hands over: not a stranger, not the signing key.
+        assert!(pinned.handed_over(&handover(&stranger, &new_cert, t).unwrap(), now()).unwrap_err().contains("not signed"));
+        assert!(pinned.handed_over(&handover(&signing, &new_cert, t).unwrap(), now()).unwrap_err().contains("not signed"));
+        // Not again, nor an older one, nor one from the future.
+        let another = certificate(&new_seed().unwrap(), "another").unwrap();
+        assert!(next.handed_over(&handover(&recovery, &another, t).unwrap(), now()).unwrap_err().contains("no later"));
+        assert!(next.handed_over(&handover(&recovery, &new_cert, t + 1).unwrap(), now()).unwrap_err().contains("no new signing key"));
+        assert!(pinned.handed_over(&handover(&recovery, &new_cert, now() + 3 * 86400).unwrap(), now()).unwrap_err().contains("future"));
+        // To a signing key it has already (the lost one): no handover.
+        assert!(pinned.handed_over(&handover(&recovery, &certificate(&signing, "s").unwrap(), t).unwrap(), now()).unwrap_err().contains("no new signing key"));
+        // Changed after it was signed, or not one at all.
+        assert!(pinned.handed_over(&text.replacen("1700000000", "1700000009", 1), now()).is_err());
+        assert!(pinned.handed_over(&text.replacen("\n1700000000\n", "\n+1700000000\n", 1), now()).is_err());
+        assert!(pinned.handed_over(&text.replace('\n', "\r\n"), now()).is_err());
+        assert!(pinned.handed_over("hello", now()).is_err());
+        // The recovery key cannot be handed to itself; a file of two certificates, or none, is refused.
+        assert!(handover(&recovery, &certificate(&recovery, "again").unwrap(), t).unwrap_err().contains("recovery key"));
+        assert!(handover(&recovery, &format!("{new_cert}{new_cert}"), t).unwrap_err().contains("not one certificate"));
+        assert!(handover(&recovery, "not a certificate", t).is_err());
+        // What else the file holds is left out.
+        // A key's block, made here so that no such text sits in the source.
+        let label = ["PRIV", "ATE KEY"].concat();
+        let with_key = format!("-----BEGIN {label}-----\nMC4CAQ\n-----END {label}-----\n{new_cert}");
+        let clean = handover(&recovery, &with_key, t).unwrap();
+        assert!(!clean.contains(&label));
+        assert!(pinned.handed_over(&clean, now()).is_ok());
+        // One key (kept by nuthatch, from before) hands over to two.
+        let one = signers(&[&certificate(&signing, "s").unwrap()]);
+        let said = keys_statement(t, &[new_cert.clone(), certificate(&recovery, "r").unwrap()]);
+        let from_one = format!("{said}signature {}\n", hex(key_pair(&signing).sign(said.as_bytes()).as_ref()));
+        assert_eq!(one.handed_over(&from_one, now()).unwrap().keys.len(), 2);
     }
 
     #[test]
@@ -357,11 +424,30 @@ mod tests {
         assert_eq!(std::fs::read_to_string(dir.join("checkd-agent.keys")).unwrap(), format!("{}\n", hex(text.as_bytes())));
         // An answer without one is left as it is.
         assert_eq!(crate::update::keys_in("none", &mut held, &exe, |_| {}).unwrap(), "none");
-        // The same handover again is refused, and nothing more is kept.
-        assert!(crate::update::keys_in(&answer, &mut held, &exe, |_| {}).unwrap_err().contains("no later"));
+        // The same handover again is passed over, and the rest read: nothing more kept.
+        assert!(crate::update::keys_in(&answer, &mut held, &exe, |_| {}).unwrap().starts_with("update "));
         assert_eq!(std::fs::read_to_string(dir.join("checkd-agent.keys")).unwrap().lines().count(), 1);
-        // Nor is one given to an agent that takes unsigned binaries.
-        assert!(crate::update::keys_in(&answer, &mut None, &exe, |_| {}).is_err());
+        assert_eq!(held.as_ref().unwrap().at, 300);
+        // Nor taken by an agent that takes unsigned binaries.
+        assert!(crate::update::keys_in(&answer, &mut None, &exe, |_| {}).unwrap().starts_with("update "));
+        assert!(crate::update::keys_in("keys zz\nnone", &mut held, &exe, |_| {}).unwrap() == "none");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn the_time_of_the_keys_installed() {
+        let (signing, recovery, old, new) = (new_seed().unwrap(), new_seed().unwrap(), new_seed().unwrap(), new_seed().unwrap());
+        let dir = std::env::temp_dir().join(format!("checkd-keys-at-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        // Installed after a handover at 500: one from before is not taken.
+        let file = dir.join("signer.crt");
+        std::fs::write(&file, format!("{}500\n{}{}", crate::update::KEYS_AT, certificate(&signing, "s").unwrap(), certificate(&recovery, "r").unwrap())).unwrap();
+        let pinned = crate::update::read_signer(&file).unwrap();
+        assert_eq!((pinned.at, pinned.keys.len()), (500, 2));
+        assert!(pinned.handed_over(&handover(&recovery, &certificate(&old, "o").unwrap(), 400).unwrap(), now()).unwrap_err().contains("no later"));
+        assert!(pinned.handed_over(&handover(&recovery, &certificate(&new, "n").unwrap(), 600).unwrap(), now()).is_ok());
+        std::fs::write(&file, format!("{}soon\n{}", crate::update::KEYS_AT, certificate(&signing, "s").unwrap())).unwrap();
+        assert!(crate::update::read_signer(&file).unwrap_err().contains("not a time"));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

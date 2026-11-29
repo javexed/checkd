@@ -17,10 +17,12 @@
 //! one it has: so whoever can change the binaries nuthatch serves cannot
 //! change the agent.
 //!
-//! The keys it takes change only by a handover signed by one of them
-//! (`checkd sign --replace-key`): nuthatch passes it on with an answer, the
-//! agent keeps each one it took beside its binary (`<name>.keys`) and
-//! checks them again, from the file's certificates, at each start.
+//! The keys it takes change only by a handover (`checkd sign
+//! --replace-key`): of two keys, a signing key and a recovery key, the
+//! recovery key signs it and stays, and the signing key is a new one.
+//! nuthatch passes it on with an answer; the agent keeps each one it took
+//! beside its binary (`<name>.keys`) and checks them again, from the
+//! file's certificates and the time it gives, at each start.
 //!
 //! A new binary is on trial (`<name>.trial`) until it connects to an
 //! engine. One that has not within ten minutes, or was started three times
@@ -63,7 +65,8 @@ pub struct Update {
 }
 
 /// The keys this agent takes binaries signed by, and when they were handed
-/// over to (0 for those of `--update-signer`).
+/// over to. Of two, the first signs binaries and the second, the recovery
+/// key, signs handovers too.
 #[derive(Clone, Debug)]
 pub struct Signers {
     pub keys: Vec<Signer>,
@@ -80,25 +83,42 @@ impl Signers {
         self.keys.iter().map(|key| hex(&key.id)).collect::<Vec<_>>().join(",")
     }
 
-    /// The keys a handover gives: when it is signed by one of these keys,
-    /// and later than the last one taken.
-    pub fn handed_over(&self, text: &str) -> Result<Signers, String> {
+    /// The keys a handover gives: two, a new signing key and the recovery
+    /// key, which signed it (or the one key there was, which hands over to
+    /// two); later than the last one taken, and not later than a day from
+    /// now. nuthatch's signing.ts reads it the same way.
+    pub fn handed_over(&self, text: &str, now: u64) -> Result<Signers, String> {
         let (said, signature) = text.rsplit_once("signature ").ok_or("a handover of keys without its signature")?;
         let signature = unhex(signature.trim()).ok_or("a handover of keys with a signature that is not hex")?;
-        let mut lines = said.lines();
-        if lines.next() != Some(KEYS_HEAD.trim_end()) {
-            return Err("not a handover of keys".into());
+        let rest = said.strip_prefix(KEYS_HEAD).ok_or("not a handover of keys")?;
+        let (time, certificates) = rest.split_once('\n').ok_or("a handover of keys without its time")?;
+        if time.is_empty() || time.len() > 15 || !time.bytes().all(|b| b.is_ascii_digit()) {
+            return Err("a handover of keys without its time".into());
         }
-        let at: u64 = lines.next().and_then(|t| t.parse().ok()).ok_or("a handover of keys without its time")?;
-        if !self.keys.iter().any(|key| key.verifies(said.as_bytes(), &signature)) {
-            return Err("a handover of keys not signed by a key this agent takes".into());
+        let at: u64 = time.parse().map_err(|_| "a handover of keys without its time")?;
+        let keys = signers_in(certificates.as_bytes());
+        if keys.len() != 2 || certificates.matches("-----BEGIN CERTIFICATE-----").count() != 2 {
+            return Err("a handover of keys that does not give two keys".into());
+        }
+        let (by, stays) = match self.keys.as_slice() {
+            [only] => (only, None),
+            [_, recovery] => (recovery, Some(recovery)),
+            _ => return Err("this agent takes no handover of keys".into()),
+        };
+        if !by.verifies(said.as_bytes(), &signature) {
+            return Err("a handover of keys not signed by the recovery key this agent takes".into());
+        }
+        if stays.is_some_and(|recovery| keys[1].id != recovery.id) {
+            return Err("a handover of keys that does not keep the recovery key".into());
+        }
+        if self.keys.iter().any(|key| key.id == keys[0].id) || keys[0].id == keys[1].id {
+            return Err("a handover of keys that gives no new signing key".into());
         }
         if at <= self.at {
             return Err("a handover of keys no later than the one this agent has".into());
         }
-        let keys = signers_in(said.as_bytes());
-        if keys.is_empty() {
-            return Err("a handover of keys that gives none".into());
+        if at > now + 24 * 3600 {
+            return Err("a handover of keys from the future".into());
         }
         Ok(Signers { keys, at })
     }
@@ -146,15 +166,27 @@ pub fn statement(file: &str, sum: &str, time: u64) -> String {
 }
 
 /// `--update-signer`: PEM certificates with Ed25519, ECDSA P-256 or P-384,
-/// or RSA keys. Only their keys count, not who issued them or until when.
+/// or RSA keys (the signing key, then the recovery key). Only their keys
+/// count, not who issued them or until when. A line `checkd-agent keys at
+/// <time>` says when they were handed over to, so that no handover before
+/// is taken.
 pub fn read_signer(path: &Path) -> Result<Signers, String> {
     let text = std::fs::read(path).map_err(|err| format!("--update-signer: cannot read {}: {err}", path.display()))?;
     let keys = signers_in(&text);
     if keys.is_empty() {
         return Err(format!("--update-signer: {} holds no Ed25519, ECDSA P-256 or P-384, or RSA key", path.display()));
     }
-    Ok(Signers { keys, at: 0 })
+    let mut at = 0;
+    for line in String::from_utf8_lossy(&text).lines() {
+        if let Some(time) = line.strip_prefix(KEYS_AT) {
+            at = time.trim().parse().map_err(|_| format!("--update-signer: {}: '{line}' is not a time", path.display()))?;
+        }
+    }
+    Ok(Signers { keys, at })
 }
+
+/// The line of `--update-signer` that says when its keys were handed over to.
+pub const KEYS_AT: &str = "checkd-agent keys at ";
 
 /// The keys of the certificates in PEM text that hold one.
 pub(crate) fn signers_in(pem: &[u8]) -> Vec<Signer> {
@@ -168,7 +200,7 @@ pub(crate) fn take_handovers(exe: &Path, signers: &mut Signers) {
     let Ok(text) = std::fs::read_to_string(beside(exe, "keys", false)) else { return };
     for line in text.lines() {
         if let Some(Ok(handover)) = unhex(line.trim()).map(String::from_utf8) {
-            if let Ok(next) = signers.handed_over(&handover) {
+            if let Ok(next) = signers.handed_over(&handover, now()) {
                 *signers = next;
             }
         }
@@ -502,15 +534,23 @@ async fn once(update: &Update, signers: &mut Option<Signers>, token: &str, exe: 
 }
 
 /// Takes a handover of keys that begins an answer (`keys <hex>` on a line
-/// of its own), keeping it beside the binary: the rest of the answer.
+/// of its own), keeping it beside the binary: the rest of the answer. One
+/// it does not take is said and passed over.
 pub(crate) fn keys_in(answer: &str, signers: &mut Option<Signers>, exe: &Path, say: fn(&str)) -> Result<String, String> {
     let Some(rest) = answer.strip_prefix("keys ") else { return Ok(answer.to_string()) };
     let (handover, rest) = rest.split_once('\n').unwrap_or((rest, ""));
     let Some(signers) = signers.as_mut() else {
-        return Err("nuthatch hands over keys to an agent that takes unsigned binaries".into());
+        say("Updates: nuthatch hands over keys to an agent that takes unsigned binaries; passed over");
+        return Ok(rest.to_string());
     };
-    let text = unhex(handover.trim()).and_then(|b| String::from_utf8(b).ok()).ok_or("nuthatch's answer is not understood")?;
-    let next = signers.handed_over(&text)?;
+    let taken = unhex(handover.trim()).and_then(|b| String::from_utf8(b).ok()).ok_or_else(|| "it is not understood".to_string()).and_then(|text| signers.handed_over(&text, now()));
+    let next = match taken {
+        Ok(next) => next,
+        Err(why) => {
+            say(&format!("Updates: nuthatch's handover of keys: {why}; passed over"));
+            return Ok(rest.to_string());
+        }
+    };
     let kept = beside(exe, "keys", false);
     let mut chain = std::fs::read_to_string(&kept).unwrap_or_default();
     chain.push_str(handover.trim());
@@ -899,10 +939,10 @@ mod tests {
         // nuthatch hands a key it kept over to keys kept away from it.
         let here = Signers { keys: signers_in(include_bytes!("../testdata/handover/here.pem")), at: 0 };
         let text = include_str!("../testdata/handover/handover.txt");
-        let next = here.handed_over(text).unwrap();
-        assert_eq!((next.at, next.keys.len()), (1_800_000_000, 2));
+        let next = here.handed_over(text, now()).unwrap();
+        assert_eq!((next.at, next.keys.len()), (1_700_000_000, 2));
         assert!(next.keys.iter().all(|k| k.id != here.keys[0].id));
-        assert!(here.handed_over(&text.replacen("1800000000", "1800000001", 1)).is_err());
+        assert!(here.handed_over(&text.replacen("1700000000", "1700000001", 1), now()).is_err());
     }
 
     // A running binary is put aside and back on Windows, where it cannot be
