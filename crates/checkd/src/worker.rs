@@ -60,9 +60,10 @@ options:
                         --update-from over https without a public
                         certificate
   --update-signer <file>
-                        take only binaries signed by the key of this
-                        certificate (PEM), and none signed before the
-                        one it has
+                        take only binaries signed by the key of one of
+                        the certificates in this file (PEM), and none
+                        signed before the one it has; the keys change
+                        only by a handover signed by one of them
 ";
 
 pub struct WorkerArgs {

@@ -99,13 +99,14 @@ refuses `--update-from`: it is updated with checkd. Linux and Windows
 
 ### Signed binaries
 
-With `--update-signer <file>`, a PEM certificate, the agent takes only
-a binary signed by that certificate's key: Ed25519, ECDSA P-256 or
-P-384, or RSA (PKCS#1 v1.5, SHA-256). Only the key counts; the
-certificate's issuer and dates do not, so a certificate renewed with
-the same key goes on working. The agent asks with `&signer=<SHA-256 of
-the key>`, in hex, and the answer is `update <file> <SHA-256> <time>
-<signature>`: the signature, in hex, is of
+With `--update-signer <file>`, PEM certificates, the agent takes only
+a binary signed by one of their keys: Ed25519, ECDSA P-256 or P-384, or
+RSA (PKCS#1 v1.5, SHA-256). Only the keys count; the certificates'
+issuers and dates do not, so a certificate renewed with the same key
+goes on working. The agent asks with `&signer=<SHA-256 of each key>`,
+in hex, separated by commas, and `&keys=1` (it takes handovers, below);
+the answer is `update <file> <SHA-256> <time> <signature>`: the
+signature, in hex, is of
 
     checkd-agent update
     <file>
@@ -116,7 +117,45 @@ each line ending in a newline, `<time>` in seconds since 1970. The
 agent keeps the time of the binary it has (`checkd-agent.signed`
 beside it) and refuses one signed at that time or before: an old binary
 with a good signature does not come back. A binary that is not signed,
-or not by that key, is refused.
+or not by one of those keys, is refused.
+
+### Keys kept away from nuthatch
+
+`checkd sign` makes and uses keys kept by whoever builds the agents (in
+a password manager), never by nuthatch, which is given their
+certificates only (nuthatch's docs/agents.md says how to set it up):
+
+- `checkd sign --new-keys <dir>`: two Ed25519 keys, a signing key and a
+  recovery key, each said once as a line of text (`checkd-key-1:` and
+  its 32-byte seed in hex) and asked back before their certificates are
+  written to `<dir>/signing.crt` and `<dir>/recovery.crt`.
+- `checkd sign <dir>`: asks for a key, without showing it, and signs
+  the binaries listed in `<dir>/SHA256SUMS`, each read again first, into
+  `<dir>/SIGNATURES`: a line for each, `<file> <SHA-256> <time>
+  <signature>`, the signature as above.
+- `checkd sign --replace-key <cert> <dir>`: asks for the key that stays
+  and writes `<dir>/KEYS`, a handover to the key of `<cert>` and the one
+  that stays, signed by the latter.
+
+A key is never written to a file.
+
+### Handovers of keys
+
+The keys an agent takes change only by a handover that one of them
+signed:
+
+    checkd-agent keys
+    <time>
+    <the new keys' certificates, PEM>
+    signature <hex>
+
+The signature is of everything before its line. nuthatch passes a
+handover to an agent that asks with keys it leads from, first in the
+answer: `keys <the handover, hex>` on a line of its own, then the answer
+as above. The agent takes it when it is signed by one of its keys and
+later than the last it took, keeps it (`checkd-agent.keys`, one per line,
+in hex) and at each start takes them again, from the certificates of
+`--update-signer`, passing over one that does not follow.
 
 ### Going back
 

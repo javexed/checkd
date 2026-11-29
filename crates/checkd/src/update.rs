@@ -13,8 +13,14 @@
 //! no pin, by the usual authorities; plain HTTP only to this machine.
 //!
 //! With `--update-signer` it takes only a binary whose SHA-256 is signed by
-//! the key of that certificate, and none signed before the one it has: so
-//! whoever can change the binaries nuthatch serves cannot change the agent.
+//! the key of one of that file's certificates, and none signed before the
+//! one it has: so whoever can change the binaries nuthatch serves cannot
+//! change the agent.
+//!
+//! The keys it takes change only by a handover signed by one of them
+//! (`checkd sign --replace-key`): nuthatch passes it on with an answer, the
+//! agent keeps each one it took beside its binary (`<name>.keys`) and
+//! checks them again, from the file's certificates, at each start.
 //!
 //! A new binary is on trial (`<name>.trial`) until it connects to an
 //! engine. One that has not within ten minutes, or was started three times
@@ -53,7 +59,64 @@ pub struct Update {
     pub from: Url,
     /// SHA-256 of nuthatch's public key (its SubjectPublicKeyInfo).
     pub pin: Option<[u8; 32]>,
-    pub signer: Option<Signer>,
+    pub signer: Option<Signers>,
+}
+
+/// The keys this agent takes binaries signed by, and when they were handed
+/// over to (0 for those of `--update-signer`).
+#[derive(Clone, Debug)]
+pub struct Signers {
+    pub keys: Vec<Signer>,
+    pub at: u64,
+}
+
+impl Signers {
+    pub(crate) fn signs(&self, file: &str, sum: &str, time: u64, signature: &[u8]) -> bool {
+        self.keys.iter().any(|key| key.signs(file, sum, time, signature))
+    }
+
+    /// The SHA-256s of the keys, as nuthatch knows them, in hex, with commas.
+    pub fn ids(&self) -> String {
+        self.keys.iter().map(|key| hex(&key.id)).collect::<Vec<_>>().join(",")
+    }
+
+    /// The keys a handover gives: when it is signed by one of these keys,
+    /// and later than the last one taken.
+    pub fn handed_over(&self, text: &str) -> Result<Signers, String> {
+        let (said, signature) = text.rsplit_once("signature ").ok_or("a handover of keys without its signature")?;
+        let signature = unhex(signature.trim()).ok_or("a handover of keys with a signature that is not hex")?;
+        let mut lines = said.lines();
+        if lines.next() != Some(KEYS_HEAD.trim_end()) {
+            return Err("not a handover of keys".into());
+        }
+        let at: u64 = lines.next().and_then(|t| t.parse().ok()).ok_or("a handover of keys without its time")?;
+        if !self.keys.iter().any(|key| key.verifies(said.as_bytes(), &signature)) {
+            return Err("a handover of keys not signed by a key this agent takes".into());
+        }
+        if at <= self.at {
+            return Err("a handover of keys no later than the one this agent has".into());
+        }
+        let keys = signers_in(said.as_bytes());
+        if keys.is_empty() {
+            return Err("a handover of keys that gives none".into());
+        }
+        Ok(Signers { keys, at })
+    }
+}
+
+/// What begins a handover of keys (`checkd sign --replace-key` writes it).
+pub const KEYS_HEAD: &str = "checkd-agent keys\n";
+
+/// What is signed for a handover: the time, then the keys' certificates.
+/// The agent reads handovers; `checkd sign` writes them.
+#[allow(dead_code)]
+pub fn keys_statement(time: u64, certificates: &[String]) -> String {
+    let mut out = format!("{KEYS_HEAD}{time}\n");
+    for pem in certificates {
+        out.push_str(pem.trim_end());
+        out.push('\n');
+    }
+    out
 }
 
 /// The key that signs the binaries, from a certificate.
@@ -69,7 +132,11 @@ impl Signer {
     /// Whether `signature` signs this binary: its file name, SHA-256 and
     /// the time it was signed.
     fn signs(&self, file: &str, sum: &str, time: u64, signature: &[u8]) -> bool {
-        ring::signature::UnparsedPublicKey::new(self.algorithm, &self.key).verify(statement(file, sum, time).as_bytes(), signature).is_ok()
+        self.verifies(statement(file, sum, time).as_bytes(), signature)
+    }
+
+    fn verifies(&self, message: &[u8], signature: &[u8]) -> bool {
+        ring::signature::UnparsedPublicKey::new(self.algorithm, &self.key).verify(message, signature).is_ok()
     }
 }
 
@@ -78,12 +145,34 @@ pub fn statement(file: &str, sum: &str, time: u64) -> String {
     format!("checkd-agent update\n{file}\n{sum}\n{time}\n")
 }
 
-/// `--update-signer`: a PEM certificate with an Ed25519, ECDSA P-256 or
-/// P-384, or RSA key. Only its key counts, not who issued it or until when.
-pub fn read_signer(path: &Path) -> Result<Signer, String> {
+/// `--update-signer`: PEM certificates with Ed25519, ECDSA P-256 or P-384,
+/// or RSA keys. Only their keys count, not who issued them or until when.
+pub fn read_signer(path: &Path) -> Result<Signers, String> {
+    let text = std::fs::read(path).map_err(|err| format!("--update-signer: cannot read {}: {err}", path.display()))?;
+    let keys = signers_in(&text);
+    if keys.is_empty() {
+        return Err(format!("--update-signer: {} holds no Ed25519, ECDSA P-256 or P-384, or RSA key", path.display()));
+    }
+    Ok(Signers { keys, at: 0 })
+}
+
+/// The keys of the certificates in PEM text that hold one.
+pub(crate) fn signers_in(pem: &[u8]) -> Vec<Signer> {
     use rustls::pki_types::pem::PemObject;
-    let cert = CertificateDer::from_pem_file(path).map_err(|err| format!("--update-signer: cannot read {}: {err}", path.display()))?;
-    signer_of(cert.as_ref()).ok_or_else(|| format!("--update-signer: {} holds no Ed25519, ECDSA P-256 or P-384, or RSA key", path.display()))
+    CertificateDer::pem_slice_iter(pem).filter_map(Result::ok).filter_map(|cert| signer_of(cert.as_ref())).collect()
+}
+
+/// The handovers this agent took, one per line in hex, applied again from
+/// the keys of `--update-signer`; one that no longer follows is passed over.
+pub(crate) fn take_handovers(exe: &Path, signers: &mut Signers) {
+    let Ok(text) = std::fs::read_to_string(beside(exe, "keys", false)) else { return };
+    for line in text.lines() {
+        if let Some(Ok(handover)) = unhex(line.trim()).map(String::from_utf8) {
+            if let Ok(next) = signers.handed_over(&handover) {
+                *signers = next;
+            }
+        }
+    }
 }
 
 fn signer_of(cert: &[u8]) -> Option<Signer> {
@@ -173,7 +262,7 @@ pub fn read_pin(text: &str) -> Result<[u8; 32], String> {
     unhex(text).and_then(|bytes| <[u8; 32]>::try_from(bytes).ok()).ok_or_else(bad)
 }
 
-fn unhex(text: &str) -> Option<Vec<u8>> {
+pub(crate) fn unhex(text: &str) -> Option<Vec<u8>> {
     if !text.len().is_multiple_of(2) || !text.is_ascii() {
         return None;
     }
@@ -201,7 +290,7 @@ fn beside(exe: &Path, tag: &str, runs: bool) -> PathBuf {
     exe.with_file_name(format!("{stem}.{tag}{extension}"))
 }
 
-fn now() -> u64 {
+pub(crate) fn now() -> u64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
 }
 
@@ -281,11 +370,11 @@ fn go_back(exe: &Path, sum: &str) -> Result<(), String> {
     Ok(())
 }
 
-fn hex(bytes: &[u8]) -> String {
+pub(crate) fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
-fn sha256(bytes: &[u8]) -> String {
+pub(crate) fn sha256(bytes: &[u8]) -> String {
     hex(ring::digest::digest(&ring::digest::SHA256, bytes).as_ref())
 }
 
@@ -332,11 +421,15 @@ pub async fn watch(update: Update, token: String, say: fn(&str)) {
         },
         Err(why) => say(&format!("Updates: {why}")),
     }
+    let mut signers = update.signer.clone();
+    if let Some(signers) = &mut signers {
+        take_handovers(&exe, signers);
+    }
     // Spread out, so that hosts started together do not ask together.
     let spread = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.subsec_millis() as u64).unwrap_or(0);
     tokio::time::sleep(Duration::from_secs(30) + Duration::from_millis(spread * 60)).await;
     loop {
-        match once(&update, &token, &exe, file).await {
+        match once(&update, &mut signers, &token, &exe, file, say).await {
             Ok(Some(sum)) => {
                 say(&format!("Updated: {} is now {sum}; ending, to be started anew", exe.display()));
                 return;
@@ -349,17 +442,19 @@ pub async fn watch(update: Update, token: String, say: fn(&str)) {
 }
 
 /// One asking: the new binary's SHA-256 when it was put in place.
-async fn once(update: &Update, token: &str, exe: &Path, file: &str) -> Result<Option<String>, String> {
+async fn once(update: &Update, signers: &mut Option<Signers>, token: &str, exe: &Path, file: &str, say: fn(&str)) -> Result<Option<String>, String> {
     let have = sha256(&std::fs::read(exe).map_err(|err| format!("cannot read {}: {err}", exe.display()))?);
     let arch = std::env::consts::ARCH;
     // Linux says nothing of its system, as agents did before Windows ones asked.
     let os = if std::env::consts::OS == "linux" { String::new() } else { format!("&os={}", std::env::consts::OS) };
-    let signer = update.signer.as_ref().map(|s| format!("&signer={}", hex(&s.id))).unwrap_or_default();
+    // keys=1: it takes a handover of keys with the answer.
+    let signer = signers.as_ref().map(|s| format!("&signer={}&keys=1", s.ids())).unwrap_or_default();
     let refused = refused(exe);
     let refusing = refused.as_ref().map(|sum| format!("&refused={sum}")).unwrap_or_default();
     let ask = update.from.at(&format!("{}?arch={arch}&have={have}{os}{signer}{refusing}", update.from.path));
     let answer = get(&ask, update.pin, Some(token), MOST_ANSWER).await?;
     let answer = String::from_utf8_lossy(&answer);
+    let answer = keys_in(&answer, signers, exe, say)?;
     let parts: Vec<&str> = answer.split_whitespace().collect();
     let (named, sum, signed) = match parts.as_slice() {
         ["none"] => return Ok(None),
@@ -375,7 +470,7 @@ async fn once(update: &Update, token: &str, exe: &Path, file: &str) -> Result<Op
     }
     // Signed by the key it was given, and later than the binary it has.
     let mut signed_at = None;
-    if let Some(signer) = &update.signer {
+    if let Some(signer) = signers.as_ref() {
         let Some((time, signature)) = signed else {
             return Err("nuthatch's binary is not signed".into());
         };
@@ -404,6 +499,26 @@ async fn once(update: &Update, token: &str, exe: &Path, file: &str) -> Result<Op
         let _ = std::fs::write(beside(exe, "signed", false), format!("{time}\n"));
     }
     Ok(Some(sum.to_string()))
+}
+
+/// Takes a handover of keys that begins an answer (`keys <hex>` on a line
+/// of its own), keeping it beside the binary: the rest of the answer.
+pub(crate) fn keys_in(answer: &str, signers: &mut Option<Signers>, exe: &Path, say: fn(&str)) -> Result<String, String> {
+    let Some(rest) = answer.strip_prefix("keys ") else { return Ok(answer.to_string()) };
+    let (handover, rest) = rest.split_once('\n').unwrap_or((rest, ""));
+    let Some(signers) = signers.as_mut() else {
+        return Err("nuthatch hands over keys to an agent that takes unsigned binaries".into());
+    };
+    let text = unhex(handover.trim()).and_then(|b| String::from_utf8(b).ok()).ok_or("nuthatch's answer is not understood")?;
+    let next = signers.handed_over(&text)?;
+    let kept = beside(exe, "keys", false);
+    let mut chain = std::fs::read_to_string(&kept).unwrap_or_default();
+    chain.push_str(handover.trim());
+    chain.push('\n');
+    std::fs::write(&kept, chain).map_err(|err| format!("cannot write {}: {err}", kept.display()))?;
+    *signers = next;
+    say(&format!("Updates: took the keys handed over at {}", signers.at));
+    Ok(rest.to_string())
 }
 
 /// Puts the new binary in place of the running one, once it has run,
@@ -747,7 +862,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("checkd-signer-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("signer.crt"), cert.pem()).unwrap();
-        assert_eq!(read_signer(&dir.join("signer.crt")).unwrap().id, signer.id);
+        assert_eq!(read_signer(&dir.join("signer.crt")).unwrap().keys[0].id, signer.id);
         assert!(read_signer(&dir.join("none.crt")).unwrap_err().contains("cannot read"));
         std::fs::remove_dir_all(&dir).unwrap();
     }
@@ -777,6 +892,17 @@ mod tests {
         }
         assert_eq!(seen, 3);
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_handover_made_by_nuthatch() {
+        // nuthatch hands a key it kept over to keys kept away from it.
+        let here = Signers { keys: signers_in(include_bytes!("../testdata/handover/here.pem")), at: 0 };
+        let text = include_str!("../testdata/handover/handover.txt");
+        let next = here.handed_over(text).unwrap();
+        assert_eq!((next.at, next.keys.len()), (1_800_000_000, 2));
+        assert!(next.keys.iter().all(|k| k.id != here.keys[0].id));
+        assert!(here.handed_over(&text.replacen("1800000000", "1800000001", 1)).is_err());
     }
 
     // A running binary is put aside and back on Windows, where it cannot be
