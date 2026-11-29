@@ -187,7 +187,7 @@ enum Asked {
     #[cfg(feature = "workers")]
     Worker(worker::WorkerArgs),
     #[cfg(feature = "workers")]
-    MakeCerts(PathBuf, Vec<String>),
+    MakeTlsFiles(PathBuf, Vec<String>),
 }
 
 fn parse_run(mut args: impl Iterator<Item = String>) -> Result<run::RunArgs, String> {
@@ -344,7 +344,7 @@ fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Asked, String> {
             if names.is_empty() {
                 return Err(format!("make-certs needs the engine's host names\n\n{USAGE}"));
             }
-            return Ok(Asked::MakeCerts(PathBuf::from(dir), names));
+            return Ok(Asked::MakeTlsFiles(PathBuf::from(dir), names));
         }
         #[cfg(not(feature = "workers"))]
         Some("worker" | "make-certs") => {
@@ -417,7 +417,7 @@ fn main() -> ExitCode {
         #[cfg(feature = "workers")]
         Ok(Asked::Worker(args)) => return worker::run(args),
         #[cfg(feature = "workers")]
-        Ok(Asked::MakeCerts(dir, names)) => {
+        Ok(Asked::MakeTlsFiles(dir, names)) => {
             return match tls::make_certs(&dir, &names) {
                 Ok(()) => {
                     println!(
